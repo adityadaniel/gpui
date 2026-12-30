@@ -490,6 +490,13 @@ vertex ShadowVertexOutput shadow_vertex(
       {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
 }
 
+constexpr float SHADOW_DITHER_AMPLITUDE = 0.037;
+
+inline float interleaved_gradient_noise(float2 pixel) {
+  float3 magic = float3(0.06711056, 0.00583715, 52.9829189);
+  return fract(magic.z * fract(dot(pixel, magic.xy)));
+}
+
 fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
                                 constant Shadow *shadows
                                 [[buffer(ShadowInputIndex_Shadows)]]) {
@@ -538,7 +545,13 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     }
   }
 
-  return input.color * float4(1., 1., 1., alpha);
+  float coverage = input.color.a * alpha;
+  if (shadow.blur_radius > 0.) {
+    float noise = interleaved_gradient_noise(input.position.xy) - 0.5;
+    coverage = saturate(coverage + noise * SHADOW_DITHER_AMPLITUDE);
+  }
+
+  return float4(input.color.rgb, coverage);
 }
 
 struct UnderlineVertexOutput {
