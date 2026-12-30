@@ -490,7 +490,7 @@ vertex ShadowVertexOutput shadow_vertex(
       {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
 }
 
-constexpr float SHADOW_DITHER_AMPLITUDE = 0.037;
+constant float SHADOW_DITHER_AMPLITUDE = 0.037;
 
 inline float interleaved_gradient_noise(float2 pixel) {
   float3 magic = float3(0.06711056, 0.00583715, 52.9829189);
