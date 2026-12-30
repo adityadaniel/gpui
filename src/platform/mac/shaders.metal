@@ -490,8 +490,6 @@ vertex ShadowVertexOutput shadow_vertex(
       {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w}};
 }
 
-constant float SHADOW_DITHER_AMPLITUDE = 0.037;
-
 inline float interleaved_gradient_noise(float2 pixel) {
   float3 magic = float3(0.06711056, 0.00583715, 52.9829189);
   return fract(magic.z * fract(dot(pixel, magic.xy)));
@@ -546,12 +544,21 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
   }
 
   float coverage = input.color.a * alpha;
-  if (shadow.blur_radius > 0.) {
-    float noise = interleaved_gradient_noise(input.position.xy) - 0.5;
-    coverage = saturate(coverage + noise * SHADOW_DITHER_AMPLITUDE);
+  if (shadow.blur_radius == 0. || coverage <= 0.) {
+    return float4(input.color.rgb, coverage);
   }
 
-  return float4(input.color.rgb, coverage);
+  // The target is 8-bit, so a wide soft shadow quantizes into visible bands. Dither the
+  // composited result by up to one 8-bit step: the blend is rgb * a + dst * (1 - a), so
+  // adding n / (255 * a) to rgb moves the result by exactly n / 255 on any destination
+  // and leaves alpha alone. The noise window slides to stay inside [0, 1] per channel.
+  float3 rgb = input.color.rgb;
+  float3 reach = 255. * coverage;
+  float3 low = clamp(-rgb * reach, -0.5, 0.);
+  low = min(low, (1. - rgb) * reach - 1.);
+  float noise = interleaved_gradient_noise(input.position.xy);
+  rgb = saturate(rgb + (low + noise) / reach);
+  return float4(rgb, coverage);
 }
 
 struct UnderlineVertexOutput {
