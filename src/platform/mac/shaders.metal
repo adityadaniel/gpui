@@ -28,6 +28,9 @@ float pick_corner_radius(float2 center_to_point, Corners_ScaledPixels corner_rad
 float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
                Corners_ScaledPixels corner_radii);
 float quad_sdf_impl(float2 center_to_point, float corner_radius);
+float g2_corner_extent(float2 half_size, float corner_radius);
+float g2_rounded_rect_sdf(float2 point, float2 half_size, float corner_radius);
+float g2_half_width(float y, float2 half_size, float corner_radius);
 float gaussian(float x, float sigma);
 float2 erf(float2 x);
 float blur_along_x(float x, float y, float sigma, float corner,
@@ -150,10 +153,15 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   // mirrored into bottom right quadrant.
   float2 corner_center_to_point = corner_to_point + corner_radius;
 
+  // Extent of the continuous (G2 squircle) corner along each edge.
+  float corner_extent = g2_corner_extent(half_size, corner_radius);
+  float2 corner_extent_to_point = corner_to_point + corner_extent;
+
   // Whether the nearest point on the border is rounded
   bool is_near_rounded_corner =
-    corner_center_to_point.x >= 0.0 &&
-    corner_center_to_point.y >= 0.0;
+    corner_radius > 0.0 &&
+    corner_extent_to_point.x >= 0.0 &&
+    corner_extent_to_point.y >= 0.0;
 
   // Vector from straight border inner corner to point.
   //
@@ -179,7 +187,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   }
 
   // Signed distance of the point to the outside edge of the quad's border
-  float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+  float outer_sdf = g2_rounded_rect_sdf(center_to_point, half_size, corner_radius);
 
   // Approximate signed distance of the point to the inside edge of the quad's
   // border. It is negative outside this edge (within the border), and
@@ -190,7 +198,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   //   nearest-point-on-ellipse.
   // * When it is quickly known to be outside the edge, -1.0 is used.
   float inner_sdf = 0.0;
-  if (corner_center_to_point.x <= 0.0 || corner_center_to_point.y <= 0.0) {
+  if (!is_near_rounded_corner) {
     // Fast paths for straight borders
     inner_sdf = -max(straight_border_inner_corner_to_point.x,
                      straight_border_inner_corner_to_point.y);
@@ -307,8 +315,8 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
         max_t = upto_tl + c_tl;
 
         if (is_near_rounded_corner) {
-          float radians = atan2(corner_center_to_point.y, corner_center_to_point.x);
-          float corner_t = radians * corner_radius;
+          float radians = atan2(corner_extent_to_point.y, corner_extent_to_point.x);
+          float corner_t = radians * corner_extent;
 
           if (center_to_point.x >= 0.0) {
             if (center_to_point.y < 0.0) {
@@ -1073,9 +1081,74 @@ float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
     float2 center = float2(bounds.origin.x, bounds.origin.y) + half_size;
     float2 center_to_point = point - center;
     float corner_radius = pick_corner_radius(center_to_point, corner_radii);
-    float2 corner_to_point = fabs(center_to_point) - half_size;
-    float2 corner_center_to_point = corner_to_point + corner_radius;
-    return quad_sdf_impl(corner_center_to_point, corner_radius);
+    return g2_rounded_rect_sdf(center_to_point, half_size, corner_radius);
+}
+
+// Extent of a continuous (Apple-style G2 squircle) corner along each edge.
+float g2_corner_extent(float2 half_size, float corner_radius) {
+    float min_h = max(min(half_size.x, half_size.y), 0.5);
+    float r = clamp(corner_radius, 0.0, min_h);
+    if (r < 0.25) {
+        return r;
+    }
+    float circ = smoothstep(min_h * 0.65, min_h * 0.98, r);
+    return mix(r * 1.528665, r, circ);
+}
+
+// Signed distance to a rounded rect with continuous G2 squircle corners
+// (CALayerCornerCurve.continuous). Positive outside, negative inside.
+float g2_rounded_rect_sdf(float2 point, float2 half_size, float corner_radius) {
+    float min_h = max(min(half_size.x, half_size.y), 0.5);
+    float r = clamp(corner_radius, 0.0, min_h);
+    float2 ap = abs(point);
+    if (r < 0.25) {
+        float2 q = ap - half_size;
+        return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+    }
+    float circ = smoothstep(min_h * 0.65, min_h * 0.98, r);
+    float kr = r * 1.528665;
+    float r_eff = mix(kr, r, circ);
+    float2 q_eff = ap - half_size + float2(r_eff);
+    float2 a = abs(max(float2(0.0), (ap - half_size + float2(kr)) / kr));
+    float len_a = length(a);
+    float m_max = max(a.x, a.y);
+    float m_min = min(a.x, a.y);
+    float ratio = (m_max == 0.0) ? 0.0 : saturate(m_min / m_max);
+    float poly = ((((-0.926054 * ratio + 3.15601) * ratio - 3.64122) * ratio + 1.26803) * ratio + 0.268531);
+    float sq = len_a + 1.0 - 1.0 / (1.0 - ratio * ratio * saturate(len_a) * poly);
+    float ci = length(max(float2(0.0), a * 1.528665 - 0.528665)) * 0.65416557 + 0.34583443;
+    float v = mix(sq, ci, circ);
+    float corner_d = (v - 1.0) * kr;
+    float interior_d = min(max(q_eff.x, q_eff.y), 0.0);
+    return interior_d + corner_d;
+}
+
+// Horizontal half-width of the G2 shape at row y (relative to its center).
+float g2_half_width(float y, float2 half_size, float corner_radius) {
+    float min_h = max(min(half_size.x, half_size.y), 0.5);
+    float r = clamp(corner_radius, 0.0, min_h);
+    if (r < 0.25) {
+        return half_size.x;
+    }
+    float extent = g2_corner_extent(half_size, r);
+    float ay = abs(y);
+    if (half_size.y - ay >= extent) {
+        return half_size.x;
+    }
+    if (g2_rounded_rect_sdf(float2(0.0, ay), half_size, r) > 0.0) {
+        return 0.0;
+    }
+    float lo = 0.0;
+    float hi = half_size.x;
+    for (int i = 0; i < 10; i++) {
+        float mid = 0.5 * (lo + hi);
+        if (g2_rounded_rect_sdf(float2(mid, ay), half_size, r) < 0.0) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return 0.5 * (lo + hi);
 }
 
 // Implementation of quad signed distance field
@@ -1112,9 +1185,7 @@ float2 erf(float2 x) {
 
 float blur_along_x(float x, float y, float sigma, float corner,
                    float2 half_size) {
-  float delta = min(half_size.y - corner - abs(y), 0.);
-  float curved =
-      half_size.x - corner + sqrt(max(0., corner * corner - delta * delta));
+  float curved = g2_half_width(y, half_size, corner);
   float2 integral =
       0.5 + 0.5 * erf((x + float2(-curved, curved)) * (sqrt(0.5) / sigma));
   return integral.y - integral.x;
